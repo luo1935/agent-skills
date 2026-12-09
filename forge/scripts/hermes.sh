@@ -21,7 +21,9 @@ CONTINUE=0
 PROMPT_FILE=""
 OUT_FORMAT=""
 CWD=""
-CLAUDE_BIN="${CLAUDE_CODE_BIN:-claude}"
+# 默认经轻量包装脚本调用，把 --add-dir 注入 CLI；如需绕过，设 CLAUDE_CODE_BIN=claude。
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+CLAUDE_BIN="${CLAUDE_CODE_BIN:-$SCRIPT_DIR/claude-dirs.sh}"
 NOISE='Claude Code ignored the certificate'
 DRY_RUN=0
 
@@ -38,6 +40,7 @@ STATE_DIR="${FORGE_STATE_DIR:-${TMPDIR:-/tmp}/forge-hermes}"
 
 VERBOSE=0
 EXTRA_ARGS=()
+ADD_DIR_INPUT=""
 SLOT_FILE=""
 TMP_PROMPT=""
 TMP_OUT=""
@@ -53,6 +56,7 @@ Options:
   --prompt-file FILE    从文件读提示词（否则从 stdin 读）
   --output-format FMT   透传给 claude，如 json
   --cwd DIR             先切到该目录再调用（影响 Claude 的项目上下文）
+  --add-dir DIR         追加 Claude 可读目录（可重复；逗号/分号分隔亦可）
 
 限流相关:
   --max-retries N       失败后最多重试次数（默认 4，对应 1/2/4/8 秒）
@@ -70,7 +74,9 @@ Options:
   -h, --help            显示帮助
 
 Env:
-  CLAUDE_CODE_BIN       覆盖 claude 可执行文件路径
+  CLAUDE_CODE_BIN       覆盖调用入口（默认 scripts/claude-dirs.sh；设 claude 可绕过包装）
+  FORGE_ADD_DIRS        追加的可读目录，分号/逗号分隔（优先级低于 --add-dir）
+  FORGE_REAL_CLAUDE_BIN 包装脚本内部调用的真正 claude 路径（默认 claude）
   FORGE_MAX_RETRIES / FORGE_MAX_CONCURRENCY / FORGE_MIN_INTERVAL /
   FORGE_QUEUE_TIMEOUT / FORGE_ATTEMPT_TIMEOUT / FORGE_MAX_DELAY_MS /
   FORGE_MAX_INLINE_WAIT / FORGE_RETRY_PARTIAL / FORGE_STATE_DIR
@@ -113,6 +119,7 @@ while [ "$#" -gt 0 ]; do
     --prompt-file) PROMPT_FILE="${2:-}"; shift 2 ;;
     --output-format) OUT_FORMAT="${2:-}"; shift 2 ;;
     --cwd) CWD="${2:-}"; shift 2 ;;
+    --add-dir) ADD_DIR_INPUT="${ADD_DIR_INPUT:+$ADD_DIR_INPUT;}${2:-}"; shift 2 ;;
     --max-retries) need_num "$1" "${2:-}"; MAX_RETRIES="$2"; shift 2 ;;
     --no-retry) MAX_RETRIES=0; shift ;;
     --max-concurrency) need_num "$1" "${2:-}"; MAX_CONC="$2"; shift 2 ;;
@@ -131,6 +138,13 @@ while [ "$#" -gt 0 ]; do
 done
 
 [ "$MAX_CONC" -ge 1 ] 2>/dev/null || { echo "--max-concurrency 必须 >= 1" >&2; exit 2; }
+
+# --add-dir 命令行值优先于环境变量；包装脚本从 FORGE_ADD_DIRS 读取。
+FORGE_ADD_DIRS="${FORGE_ADD_DIRS:-}"
+if [ -n "$ADD_DIR_INPUT" ]; then
+  FORGE_ADD_DIRS="$ADD_DIR_INPUT"
+fi
+export FORGE_ADD_DIRS
 
 command -v "$CLAUDE_BIN" >/dev/null 2>&1 || {
   echo "claude not found in PATH (set CLAUDE_CODE_BIN to override)" >&2
@@ -331,7 +345,12 @@ cleanup() {
 trap cleanup EXIT INT TERM
 
 if [ "$DRY_RUN" -eq 1 ]; then
-  printf 'claude %s\n' "${ARGS[*]}"
+  printf '%s %s\n' "$CLAUDE_BIN" "${ARGS[*]}"
+  if [ -n "$FORGE_ADD_DIRS" ]; then
+    printf 'add-dirs: %s (经 %s 注入 --add-dir)\n' "$FORGE_ADD_DIRS" "$CLAUDE_BIN"
+  else
+    printf 'add-dirs: (无，透传不注入)\n'
+  fi
   printf 'knobs: max_retries=%s max_conc=%s min_interval=%ss queue_timeout=%ss attempt_timeout=%ss\n' \
     "$MAX_RETRIES" "$MAX_CONC" "$MIN_INTERVAL" "$QUEUE_TIMEOUT" "$ATTEMPT_TIMEOUT"
   printf 'prompt: %s bytes\n' "$(wc -c < "$IN_FILE" | tr -d ' ')"

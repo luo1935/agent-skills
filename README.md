@@ -80,7 +80,8 @@ agent-skills/
 ├── forge/                            # 当前主用：合并后的三段流水线
 │   ├── SKILL.md                      # 触发边界、流水线、简报骨架与自检清单
 │   ├── scripts/
-│   │   └── hermes.sh                 # 派发封装：stdin 传参、续接、429 退避重试、并发与频率闸门、全局冷却
+│   │   ├── hermes.sh                 # 派发封装：stdin 传参、续接、429 退避重试、并发与频率闸门、全局冷却
+│   │   └── claude-dirs.sh            # 轻量包装：把 FORGE_ADD_DIRS 注入 --add-dir 后调用真正的 claude
 │   ├── references/
 │   │   ├── grilling-protocol.md      # 轮次盘问协议（改写版，含署名说明）
 │   │   ├── rate-limits.md            # 429 实战：退避公式、并发/频率闸门、幂等判断、排障
@@ -131,9 +132,15 @@ bash "$HOME/.workbuddy/skills/forge/scripts/hermes.sh" --prompt-file /tmp/prompt
 
 # 续接上一轮会话
 printf '%s' '追问内容' | bash "$HOME/.workbuddy/skills/forge/scripts/hermes.sh" --continue
+
+# 追加可读目录（注入 CLI 的 --add-dir，无需复制文件）
+printf '%s' '任务简报全文' | bash "$HOME/.workbuddy/skills/forge/scripts/hermes.sh" \
+  --add-dir "D:/work/project;D:/work/reference"
 ```
 
 脚本会校验输入非空、CLI 存在，并过滤证书告警噪音；真实错误与非零退出码原样透传。
+
+`--add-dir` 经轻量脚本 `claude-dirs.sh` 注入（也可设 `FORGE_ADD_DIRS` 环境变量，命令行优先）。注入的目录对 Claude 是**可读写**的——CLI 把它们纳入 working directories，其 `CLAUDE.md` 也会被加载；不传时原样透传，行为不变。目录不存在会跳过并告警。该参数与限流无关，减少请求次数才是降 429 的根因。
 
 ## 🧠 设计取舍
 

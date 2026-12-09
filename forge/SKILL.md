@@ -171,6 +171,28 @@ EOF
 bash "$HOME/.workbuddy/skills/forge/scripts/hermes.sh" --prompt-file /tmp/hermes_prompt.txt
 ```
 
+### 追加可读目录（`--add-dir`）
+
+让 Claude 读取当前目录之外的关联文件夹（如工作区、资料目录），用 `--add-dir` 注入 CLI 的 `--add-dir`，无需复制或移动文件：
+
+```bash
+# 单目录（可重复传，或用逗号/分号一次传多个）
+printf '%s' '简报全文' | bash "$HOME/.workbuddy/skills/forge/scripts/hermes.sh" \
+  --add-dir "/abs/path/to/related-folder"
+
+# 多目录
+printf '%s' '简报全文' | bash "$HOME/.workbuddy/skills/forge/scripts/hermes.sh" \
+  --add-dir "D:/work/project;D:/work/reference"
+```
+
+也可设环境变量 `FORGE_ADD_DIRS`（命令行 `--add-dir` 优先级更高）。实现链路：`hermes.sh` 默认的 `CLAUDE_CODE_BIN` 指向轻量脚本 `scripts/claude-dirs.sh`，它把目录转成 `--add-dir` 参数后调用真正的 `claude`；不传目录时原样透传，行为与之前一致。
+
+注意事项：
+- `--add-dir` 目录对 Claude 是**可读写**的（CLI 把它们纳入 working directories），不只是可读。只给必要的目录。
+- 目录不存在会被跳过并告警，不会导致派发失败。
+- 若需绕过包装脚本，设 `CLAUDE_CODE_BIN=claude`；包装脚本内部的真实 CLI 可用 `FORGE_REAL_CLAUDE_BIN` 指定。
+- 该参数与限流无关：加目录不会降低 429，减少请求次数才是根因（见 `references/rate-limits.md`）。
+
 ### 派发原则
 
 - **派发说明**：每次向 Claude 发送请求时，必须先向用户作出一句说明——本次要发送什么（简报的一句话目标）、为什么派发、以及会消耗用户自有的 Claude 额度。说明写在对话里给用户看，**不进入提示词正文**，不改变简报内容。
@@ -214,6 +236,7 @@ printf '%s' '追问内容' | bash "$HOME/.workbuddy/skills/forge/scripts/hermes.
 
 - `--output-format json`：需要机器解析的结构化结果（含 usage，可用来核对请求数与花费）。
 - `--cwd DIR`：先切到该目录再调用，影响 Claude 读取的项目上下文。
+- `--add-dir DIR`：追加 Claude 可读目录（可重复，或逗号/分号分隔）；优先级高于环境变量 `FORGE_ADD_DIRS`。
 - `--max-retries N` / `--no-retry`：重试次数（默认 4 次，覆盖 1/2/4/8 秒退避）。
 - `--max-concurrency N`：并发上限（默认 1，串行）。批量任务宁可串行也不要并行。
 - `--min-interval S`：两次请求启动的最小间隔（默认 3s）；批量跑时调到 8～10s 更稳。
@@ -223,11 +246,12 @@ printf '%s' '追问内容' | bash "$HOME/.workbuddy/skills/forge/scripts/hermes.
 - `--retry-partial`：已有部分输出时也重试（默认不开，避免重复执行改动）。
 - `--dry-run`：打印将要执行的命令与旋钮，不消耗额度。
 - `--verbose`：打印每次排队、退避与冷却。
-- `CLAUDE_CODE_BIN`：环境变量，覆盖可执行文件路径。
+- `CLAUDE_CODE_BIN`：环境变量，覆盖调用入口（默认 `scripts/claude-dirs.sh`；设 `claude` 可绕过包装）。
+- `FORGE_ADD_DIRS` / `FORGE_REAL_CLAUDE_BIN`：追加目录（分号/逗号分隔）/ 包装脚本内部调用的真正 CLI 路径。
 
 ### 环境事实（已验证）
 
-- `claude` 在 PATH，OAuth 已登录，无需再次认证。
+- `claude` 在 PATH（2.1.337），OAuth 已登录，无需再次认证；支持 `--add-dir <directories...>`，注入的目录纳入 working directories（可读写），其 `CLAUDE.md` 也会被加载。
 - `claude -p -` 从 stdin 读提示词，输出文本后退出；`--continue` 续接当前目录最近会话。
 - Windows 上不要用 Python `subprocess` 拉起 `claude.CMD`（会 FileNotFoundError），统一走 Bash 工具。
 - 脚本校验输入非空、`claude` 存在；退出码 `0` 成功 / `2` 用法错误 / `3` 找不到 CLI / `4` 限流重试耗尽 / `5` 排队超时 / `6` 上游非重试类错误 / `7` 有部分输出且失败 / `8` 单次调用超时。
@@ -244,4 +268,5 @@ printf '%s' '追问内容' | bash "$HOME/.workbuddy/skills/forge/scripts/hermes.
 - `assets/task-brief-template.md` — 空白简报模板，直接复制填。
 - `assets/CLAUDE.md.snippet.md` — 可直接粘进项目 CLAUDE.md 的纪律段落（省 token 主力）。
 - `assets/command-template.md` — 斜杠命令模板（重复任务固化）。
-- `scripts/hermes.sh` — 派发封装：stdin 传参、`--continue`、输出格式、目录切换、证书噪音过滤、**429 退避重试 / 并发闸门 / 频率闸门 / 全局冷却**（见 `references/rate-limits.md`）。
+- `scripts/hermes.sh` — 派发封装：stdin 传参、`--continue`、输出格式、目录切换、证书噪音过滤、**429 退避重试 / 并发闸门 / 频率闸门 / 全局冷却**、目录注入入口（见 `references/rate-limits.md`）。
+- `scripts/claude-dirs.sh` — 轻量包装：把 `FORGE_ADD_DIRS` 转成 `--add-dir` 参数后调用真正的 `claude`；默认由 `hermes.sh` 经 `CLAUDE_CODE_BIN` 调用，无目录时原样透传。
