@@ -80,9 +80,10 @@ agent-skills/
 ├── forge/                            # 当前主用：合并后的三段流水线
 │   ├── SKILL.md                      # 触发边界、流水线、简报骨架与自检清单
 │   ├── scripts/
-│   │   └── hermes.sh                 # 派发封装：stdin 传参、续接、目录切换、噪音过滤
+│   │   └── hermes.sh                 # 派发封装：stdin 传参、续接、429 退避重试、并发与频率闸门、全局冷却
 │   ├── references/
 │   │   ├── grilling-protocol.md      # 轮次盘问协议（改写版，含署名说明）
+│   │   ├── rate-limits.md            # 429 实战：退避公式、并发/频率闸门、幂等判断、排障
 │   │   ├── token-economy.md          # token 花在哪、怎么砍；会话与输出预算
 │   │   ├── model-targets.md          # 强弱模型能力对照、失败模式与修法
 │   │   ├── patterns.md               # 7 类业务场景的必填字段
