@@ -247,6 +247,7 @@ printf '%s' '追问内容' | bash "$HOME/.workbuddy/skills/forge/scripts/hermes.
 - `--queue-timeout S` / `--attempt-timeout S`：排队上限（默认 900s）/ 单次调用超时（默认不限）。
 - `--fallback-model M`：主模型过载时自动兜底，直接消掉一类 529 失败。
 - `--max-budget-usd X`：单次花费上限，防跑偏时无限循环烧请求。
+- `--permission-mode M`：透传 claude 权限模式（`acceptEdits`／`plan`／`bypassPermissions`）。**默认模式下 claude 拒写任何文件**（Edit 与 Bash 写操作都返回"需要批准"），派发"改文件"类任务时必须带 `acceptEdits`，否则一整轮往返只换来一句"未授权"，还得重派。
 - `--retry-partial`：已有部分输出时也重试（默认不开，避免重复执行改动）。
 - `--dry-run`：打印将要执行的命令与旋钮，不消耗额度。
 - `--verbose`：打印每次排队、退避与冷却。
