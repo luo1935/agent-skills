@@ -70,6 +70,9 @@ Options:
   --retry-partial       已有部分输出时也重试（默认不重试，避免重复执行）
   --fallback-model M    主模型过载时用 M 兜底（透传 claude，直接减少 529 失败）
   --max-budget-usd X    单次调用花费上限（透传 claude）
+  --permission-mode M   透传 claude 权限模式：acceptEdits（可写文件）/plan/bypassPermissions。
+                        默认模式下 claude 拒写任何文件（Edit 与 Bash 写操作均返回"需要批准"），
+                        派发"改文件"类任务时必带 acceptEdits
   --state-dir DIR       并发/冷却状态目录（默认 $TMPDIR/forge-hermes）
   --verbose, -v         打印每次重试、排队与退避信息
   --dry-run             只打印将要执行的命令与旋钮，不真正调用
@@ -131,6 +134,7 @@ while [ "$#" -gt 0 ]; do
     --retry-partial) RETRY_PARTIAL=1; shift ;;
     --fallback-model) EXTRA_ARGS+=(--fallback-model "${2:-}"); shift 2 ;;
     --max-budget-usd) EXTRA_ARGS+=(--max-budget-usd "${2:-}"); shift 2 ;;
+    --permission-mode) EXTRA_ARGS+=(--permission-mode "${2:-}"); shift 2 ;;
     --state-dir) STATE_DIR="${2:-}"; shift 2 ;;
     --verbose|-v) VERBOSE=1; shift ;;
     --dry-run) DRY_RUN=1; shift ;;
@@ -279,7 +283,10 @@ release_slot() {
     parse_slot "$SLOT_FILE"
     pid="$SLOT_PID"
   fi
-  [ "$pid" = "$$" ] && unlink_retry "$SLOT_FILE"
+  if [ "$pid" = "$$" ]; then
+    # 释放失败必须出声：静默失败会让下一次派发先空转到 QUEUE_TIMEOUT
+    unlink_retry "$SLOT_FILE" || note "槽位释放失败：$SLOT_FILE 仍在（持有者 pid $$ 即将退出，下次派发将覆写抢占）"
+  fi
   SLOT_FILE=""
 }
 
@@ -308,9 +315,17 @@ acquire_slot() {
         reclaims=$((reclaims + 1))
         unlink "$STATE_DIR/slot.$i" 2>/dev/null
         if [ -e "$STATE_DIR/slot.$i" ]; then
-          # 删不掉（文件锁 / 权限）→ 绝不在此 continue 空转，交给外层带抖动退避
+          # 删不掉（Windows 文件锁 / 权限）但持有者已被判定为死进程 → 直接覆写抢占。
+          # 能走到这里说明原持有者不是活进程，覆写不会与活进程争槽；
+          # 而继续退避排队，下一次派发就会空等 QUEUE_TIMEOUT 秒——2026-12-10 实测空转 10 分钟。
+          set +C
+          if { printf '%s:%s:%s\n' "$$" "$SELF_START" "$(now_ms)" > "$STATE_DIR/slot.$i"; } 2>/dev/null; then
+            SLOT_FILE="$STATE_DIR/slot.$i"
+            [ $(( mask & bit )) -eq 0 ] && note "覆写抢占僵死槽位 slot.$i（pid ${pid:-空} 已消失，原文件删不掉）"
+            return 0
+          fi
           if [ $(( mask & bit )) -eq 0 ]; then
-            note "槽位 slot.$i 回收失败（pid ${pid:-空}，疑被文件锁占用），转退避重试"
+            note "槽位 slot.$i 既删不掉也覆写不了（pid ${pid:-空}），转退避重试"
             mask=$(( mask | bit ))
           fi
           break
@@ -453,9 +468,9 @@ cleanup() {
   [ "$CLEANED" -eq 1 ] && return 0
   CLEANED=1
   release_slot
-  unlink_retry "$TMP_PROMPT"
-  unlink_retry "$TMP_OUT"
-  unlink_retry "$TMP_ERR"
+  unlink_retry "$TMP_PROMPT" || note "临时文件删不掉：$TMP_PROMPT（可手动清理）"
+  unlink_retry "$TMP_OUT" || note "临时文件删不掉：$TMP_OUT（可手动清理）"
+  unlink_retry "$TMP_ERR" || note "临时文件删不掉：$TMP_ERR（可手动清理）"
   return 0
 }
 trap cleanup EXIT
