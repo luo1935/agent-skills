@@ -7,6 +7,8 @@
 #      上游给了 Retry-After 就以它为准。认证失败、额度耗尽、请求体非法等一律不重试。
 #   2. 并发闸门：槽位文件用 O_EXCL 语义原子抢占，限制同时运行的 claude 数量（默认 1，串行）；
 #      排队有超时，进程崩溃留下的僵死槽位会被回收。
+#      槽位内容为「pid:启动令牌:创建时间(ms)」：只靠 kill -0 判活会被 PID 复用骗过，
+#      必须再比一次进程启动时间；回收失败一律转退避，绝不在闸门里空转。
 #   3. 频率闸门：两次请求启动之间强制最小间隔，避免一串任务在几秒内密集打出去。
 #   4. 全局冷却：任一进程吃到 429，就把冷却截止时间写进共享状态文件，
 #      其他进程在下一次尝试前一起退避——这是「失败请求同时重试再撞一次限流」的正解。
@@ -180,46 +182,157 @@ ARGS=(-p -)
 [ -n "$OUT_FORMAT" ] && ARGS+=(--output-format "$OUT_FORMAT")
 [ "${#EXTRA_ARGS[@]}" -gt 0 ] && ARGS+=("${EXTRA_ARGS[@]}")
 
+# ---------- 槽位身份与诊断 ----------
+# 槽位内容格式 pid:启动令牌:创建时间(ms)。启动令牌取 /proc/<pid>/stat 第 22 字段：
+# PID 被系统复用时该值必然不同。只看 kill -0 会把「复用了旧 PID 的无关进程」当成
+# 持有者，槽位从此永不回收，所有派发静默卡到排队超时——2026-12-09 事故的两个成因之一。
+proc_start() {  # $1=PID → 打印 starttime 令牌；读不到则留空
+  local f="/proc/$1/stat" s
+  local -a fld
+  [ -r "$f" ] || return 0
+  s=$(< "$f") 2>/dev/null || return 0
+  [ -n "$s" ] || return 0
+  s="${s##*)}"                      # 剥掉 "pid (comm)"；comm 里可能含空格与括号
+  read -ra fld <<< "$s"             # 不用 set -- 分词，避免通配符展开
+  [ "${#fld[@]}" -ge 20 ] && printf '%s' "${fld[19]}"
+  return 0
+}
+
+SELF_START="$(proc_start $$)"
+[ -n "$SELF_START" ] || SELF_START="-"
+
+note() { printf '[hermes] %s\n' "$*" >&2; }
+
+# 出参：SLOT_PID / SLOT_START / SLOT_CREATED
+parse_slot() {  # $1=槽位文件
+  local raw=""
+  # 注意：$(<file) 只有在「命令替换里仅有这一个重定向」时才是读文件快路径，
+  # 多写一个 2>/dev/null 会让它变成执行空命令并返回空串——别加。
+  [ -f "$1" ] && raw=$(< "$1")
+  [ -n "$raw" ] && raw="${raw%%$'\n'*}"
+  SLOT_PID="${raw%%:*}"
+  SLOT_START="-"
+  SLOT_CREATED=""
+  if [ "$SLOT_PID" != "$raw" ]; then
+    local rest="${raw#*:}"
+    SLOT_START="${rest%%:*}"
+    [ "$SLOT_START" != "$rest" ] && SLOT_CREATED="${rest#*:}"
+  fi
+  case "$SLOT_PID" in ''|*[!0-9]*) SLOT_PID="" ;; esac
+  return 0
+}
+
+# 返回 0 = 僵死可回收；1 = 确实有活进程持有
+slot_stale() {  # $1=PID $2=启动令牌 $3=创建时间ms
+  local pid="$1" start="$2" created="$3" cur
+  [ -n "$pid" ] || return 0                  # 空 / 损坏内容 → 视为残留
+  [ "$pid" = "$$" ] && return 1
+  kill -0 "$pid" 2>/dev/null || return 0     # PID 已不存在
+  if [ -n "$start" ] && [ "$start" != "-" ]; then
+    cur="$(proc_start "$pid")"
+    # PID 存在但启动令牌对不上：系统把旧 PID 发给了别的进程，原持有者早已退出
+    [ -n "$cur" ] && [ "$cur" != "$start" ] && return 0
+  fi
+  # 设了单次调用超时的前提下，存活超出 timeout+60s 的槽位必定是残留
+  if [ -n "$created" ] && [ "$ATTEMPT_TIMEOUT" -gt 0 ]; then
+    case "$created" in
+      *[!0-9]*) : ;;
+      *) [ $(( $(now_ms) - created )) -gt $(( (ATTEMPT_TIMEOUT + 60) * 1000 )) ] && return 0 ;;
+    esac
+  fi
+  return 1
+}
+
+# Windows 上句柄未释放时 unlink 会失败；重试几次，仍失败就交给调用方退避
+unlink_retry() {  # $1=路径
+  local f="$1" n=0
+  [ -n "$f" ] || return 0
+  while [ "$n" -lt 3 ]; do
+    unlink "$f" 2>/dev/null
+    [ -e "$f" ] || return 0
+    n=$((n + 1))
+    sleep_ms 120
+  done
+  return 1
+}
+
+diag_slots() {
+  local i f
+  for (( i = 1; i <= MAX_CONC; i++ )); do
+    f="$STATE_DIR/slot.$i"
+    [ -f "$f" ] || continue
+    parse_slot "$f"
+    if [ -n "$SLOT_PID" ] && kill -0 "$SLOT_PID" 2>/dev/null; then
+      printf '[hermes] slot.%d：持有者 pid %s 仍在运行\n' "$i" "$SLOT_PID" >&2
+    else
+      printf '[hermes] slot.%d：持有者 pid %s 已退出（属残留，应被回收）\n' "$i" "${SLOT_PID:-未知}" >&2
+    fi
+  done
+  return 0
+}
+
 # ---------- 并发闸门 ----------
 release_slot() {
   [ -n "$SLOT_FILE" ] || return 0
-  local owner=""
-  [ -f "$SLOT_FILE" ] && owner=$(< "$SLOT_FILE")
-  [ "$owner" = "$$" ] && unlink "$SLOT_FILE" 2>/dev/null
+  local pid=""
+  if [ -f "$SLOT_FILE" ]; then
+    parse_slot "$SLOT_FILE"
+    pid="$SLOT_PID"
+  fi
+  [ "$pid" = "$$" ] && unlink_retry "$SLOT_FILE"
   SLOT_FILE=""
 }
 
 acquire_slot() {
-  local deadline i pid announced=0
+  local deadline i pid start created announced=0 reclaims mask=0 bit
   deadline=$(( $(now_ms) + QUEUE_TIMEOUT * 1000 ))
   while :; do
     i=1
+    reclaims=0
     while [ "$i" -le "$MAX_CONC" ]; do
+      # 内层也看表：抢占与回收的任意组合都不许绕开截止时间
+      [ "$(now_ms)" -ge "$deadline" ] && break
       # set -C（noclobber）下重定向是原子的：谁先建成谁拿槽，不会两个进程同时拿到
       set -C
-      if { printf '%s\n' "$$" > "$STATE_DIR/slot.$i"; } 2>/dev/null; then
+      if { printf '%s:%s:%s\n' "$$" "$SELF_START" "$(now_ms)" > "$STATE_DIR/slot.$i"; } 2>/dev/null; then
         set +C
         SLOT_FILE="$STATE_DIR/slot.$i"
         return 0
       fi
       set +C
-      # 槽位持有者已死（崩溃 / 被 Ctrl-C）→ 回收，别让一个僵死文件卡住后面所有任务
-      pid=""
-      [ -f "$STATE_DIR/slot.$i" ] && pid=$(< "$STATE_DIR/slot.$i")
-      if [ -n "$pid" ] && [ "$pid" != "$$" ] && ! kill -0 "$pid" 2>/dev/null; then
-        log "回收僵死槽位 slot.$i（pid $pid 已退出）"
+      # 槽位持有者已死（崩溃 / 被 Ctrl-C / PID 被复用）→ 回收
+      parse_slot "$STATE_DIR/slot.$i"
+      pid="$SLOT_PID"; start="$SLOT_START"; created="$SLOT_CREATED"
+      if slot_stale "$pid" "$start" "$created"; then
+        bit=$(( 1 << (i - 1) ))
+        reclaims=$((reclaims + 1))
         unlink "$STATE_DIR/slot.$i" 2>/dev/null
-        continue
+        if [ -e "$STATE_DIR/slot.$i" ]; then
+          # 删不掉（文件锁 / 权限）→ 绝不在此 continue 空转，交给外层带抖动退避
+          if [ $(( mask & bit )) -eq 0 ]; then
+            note "槽位 slot.$i 回收失败（pid ${pid:-空}，疑被文件锁占用），转退避重试"
+            mask=$(( mask | bit ))
+          fi
+          break
+        fi
+        if [ $(( mask & bit )) -eq 0 ]; then
+          note "回收僵死槽位 slot.$i（pid ${pid:-空}，启动令牌 ${start:-未知}）"
+          mask=$(( mask | bit ))
+        fi
+        [ "$reclaims" -ge 8 ] && break   # 回收多次仍未抢到，退避一轮再战
+        continue                         # 已回收，立刻重抢同一槽位
       fi
       i=$((i + 1))
     done
 
     if [ "$(now_ms)" -ge "$deadline" ]; then
       echo "排队超时（${QUEUE_TIMEOUT}s）：并发上限 $MAX_CONC 的槽位一直被占用。用 --max-concurrency 调大，或稍后再试。" >&2
+      diag_slots
       exit 5
     fi
-    if [ "$VERBOSE" -eq 1 ] && [ "$announced" -eq 0 ]; then
-      echo "[hermes] 并发已满（$MAX_CONC），进入队列等待…" >&2
+    # 排队是「看起来卡死」的高发场景，首条排队信息无条件输出，不等 --verbose
+    if [ "$announced" -eq 0 ]; then
+      note "并发已满（上限 $MAX_CONC），进入队列等待，排队上限 ${QUEUE_TIMEOUT}s"
       announced=1
     fi
     # 轮询也带抖动，避免所有排队进程同一刻醒来抢同一把锁
@@ -335,14 +448,20 @@ emit_err() {
   fi
 }
 
+CLEANED=0
 cleanup() {
+  [ "$CLEANED" -eq 1 ] && return 0
+  CLEANED=1
   release_slot
-  [ -n "$TMP_PROMPT" ] && unlink "$TMP_PROMPT" 2>/dev/null
-  [ -n "$TMP_OUT" ] && unlink "$TMP_OUT" 2>/dev/null
-  [ -n "$TMP_ERR" ] && unlink "$TMP_ERR" 2>/dev/null
+  unlink_retry "$TMP_PROMPT"
+  unlink_retry "$TMP_OUT"
+  unlink_retry "$TMP_ERR"
   return 0
 }
-trap cleanup EXIT INT TERM
+trap cleanup EXIT
+# INT/TERM 收尾后必须真的退出：只 trap cleanup 会让脚本在收尾后继续跑主循环，槽位已还、输出已删
+trap 'cleanup; exit 130' INT
+trap 'cleanup; exit 143' TERM
 
 if [ "$DRY_RUN" -eq 1 ]; then
   printf '%s %s\n' "$CLAUDE_BIN" "${ARGS[*]}"
