@@ -3,7 +3,7 @@
 > 一组自用并开源的 AI Agent 技能，面向 WorkBuddy / Claude Code 生态。
 > 把一句模糊的愿望，锻成一份能直接派工的施工委托；需要时，亲手送达执行者手中，再把结果原样带回来。
 
-本仓库包含三个技能：**forge** 是 **briefwright**（写简报）与 **hermes**（派发给 Claude Code）合并后的继任者；后两者作为历史组件保留，仍可独立使用。
+本仓库包含两个技能：**forge** 是 **briefwright**（写简报）与 **hermes**（派发给 Claude Code）合并后的继任者。`briefwright` 作为历史组件保留，仍可独立使用；`hermes` 已移除，其派发封装并入 `forge/scripts/hermes.sh`。
 
 ## 📌 目录
 
@@ -22,9 +22,8 @@
 |---|---|---|---|
 | [**forge**](./forge) | 当前主用 | 三段流水线：轮次盘问澄清缺口 → 锻任务简报 → 派发给本机 Claude Code 执行并原样带回 | 「用 Claude 做 X」「帮我写个提示词」「盘问我」 |
 | [**briefwright**](./briefwright) | 历史组件 | 只负责把模糊需求锻成任务简报，不含派发能力 | 「帮我写个提示词」「优化这段提示词」 |
-| [**hermes**](./hermes) | 历史组件 | 把提示词原样转发给本机 Claude Code CLI 并带回结果，含 `scripts/hermes.sh` 调用封装 | 「让 Claude 回答」「问问 Claude」 |
 
-三者关系：`briefwright` 产出简报，`hermes` 负责送达，`forge` 把两段并成一条闭环。
+两者关系：`briefwright` 只产出简报，`forge` 把写简报与派发并成一条闭环。
 
 ## 🧩 forge 的工作流
 
@@ -93,14 +92,13 @@ agent-skills/
 │       ├── task-brief-template.md    # 空白任务简报模板
 │       ├── CLAUDE.md.snippet.md      # 可粘进项目 CLAUDE.md 的纪律段落
 │       └── command-template.md       # 斜杠命令模板（重复任务固化）
-├── briefwright/                      # 历史组件：只写简报
-│   ├── SKILL.md
-│   ├── references/                   # 与 forge 同源的四份参考文档
-│   └── assets/                       # 与 forge 同源的三份模板
-└── hermes/                           # 历史组件：只做派发
+└── briefwright/                      # 历史组件：只写简报，不含派发
     ├── SKILL.md
-    └── scripts/hermes.sh
+    ├── references/                   # 与 forge 同源的四份参考文档
+    └── assets/                       # 与 forge 同源的三份模板
 ```
+
+> 早期独立的 `hermes/` 目录已移除，派发入口统一为 `forge/scripts/hermes.sh`（含 429 退避、并发闸门与僵死槽位回收）。
 
 ## 🚀 安装与使用
 
@@ -114,11 +112,11 @@ cp -r forge ~/.workbuddy/skills/
 cp -r forge ~/.claude/skills/
 ```
 
-也可以只安装 `briefwright`（写稿）或 `hermes`（派发）的独立版本。
+也可以只安装 `briefwright`（只写稿、不含派发）的独立版本。
 
 ### 依赖
 
-- 使用 **forge / hermes 的派发功能**：需要本机安装 Claude Code CLI，`claude` 在 PATH 中且已登录。脚本通过 stdin 传参，避开引号与特殊字符转义问题。
+- 使用 **forge 的派发功能**：需要本机安装 Claude Code CLI，`claude` 在 PATH 中且已登录。脚本通过 stdin 传参，避开引号与特殊字符转义问题。
 - 仅使用 **briefwright 的写稿功能**或 **forge 的盘问 / 写稿路径**：无外部依赖。
 
 ### 派发原理
@@ -153,13 +151,13 @@ printf '%s' '任务简报全文' | bash "$HOME/.workbuddy/skills/forge/scripts/h
 ## ❓ 常见问题
 
 **q：为什么 forge 不原样转发用户提示词？**
-a：原样转发是 hermes 的职责。forge 的定位是先把模糊需求锻成简报——用户随口说的话往往缺定位、验收与边界，直接转发会让执行者靠猜。若需要原样转发，请使用 `hermes/`，或在 forge 中明确说明。
+a：原样转发不是 forge 的职责，仓库也已不再单独维护转发组件。forge 的定位是先把模糊需求锻成简报——用户随口说的话往往缺定位、验收与边界，直接转发会让执行者靠猜。若确实需要原样转发，直接调用 `forge/scripts/hermes.sh`：该脚本只做传参、限流与结果带回，不改写提示词。
 
 **q：派发前会不会让我确认简报？**
 a：盘问段已保证信息齐备，因此简报展示与派发同步进行，不多一次往返；若你随后指出简报问题，可随时打断。信息不足时则先提问、出稿、暂停，等你点头再派。
 
-**q：这三个技能可以同时安装吗？**
-a：可以，但触发词存在重叠。建议只装 forge；历史组件用于研究、二次开发或只需要单一功能的场景。
+**q：这两个技能可以同时安装吗？**
+a：可以，但触发词存在重叠。建议只装 forge；`briefwright` 用于研究、二次开发或只需要写稿能力的场景。
 
 ## 📄 许可与致谢
 
